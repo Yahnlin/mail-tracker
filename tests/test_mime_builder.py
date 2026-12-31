@@ -738,12 +738,17 @@ def test_rich_mime_wire_structure_headers_and_cids(cfg, rich_draft):
     assert "你好" in plain.get_content() and "诚挚问候" in plain.get_content()
     assert _parts(related) == ["text/html", "image/png", "image/png", "image/jpeg"]
     html_part, *assets = related.iter_parts()
-    body_cid = "mt_" + hashlib.sha256(picture.read_bytes()).hexdigest()[:12]
-    logo_cid = "mt_" + hashlib.sha256(logo.read_bytes()).hexdigest()[:12]
+    body_cid = "mt_" + hashlib.sha256(picture.read_bytes()).hexdigest()[:12] + "@example.com"
+    logo_cid = "mt_" + hashlib.sha256(logo.read_bytes()).hexdigest()[:12] + "@example.com"
     quote_cid = "Original.CID@example.org"
+    assert related.get_param("type") == "text/html"
+    for part in msg.walk():
+        if part is not msg:
+            assert "MIME-Version" not in part
     for part, cid, source in zip(assets, [body_cid, logo_cid, quote_cid], files[:3], strict=True):
         assert part.get_content_disposition() == "inline"
         assert part.get_filename() == source.name
+        assert part.get_param("name") == source.name
         assert part["Content-ID"] == f"<{cid}>"
         assert part.get_payload(decode=True) == source.read_bytes()
     html = html_part.get_content()
@@ -769,7 +774,7 @@ def test_image_paths_file_uris_and_identical_payloads(cfg):
     msg, _, _, summary = build_mime_message(path, cfg)
     html = BeautifulSoup(_html(_wire(msg)), "html.parser")
     srcs = [tag["src"] for tag in html.select("img")]
-    assert all(re.fullmatch("cid:mt_[0-9a-f]{12}", src) for src in srcs)
+    assert all(re.fullmatch(r"cid:mt_[0-9a-f]{12}@example\.com", src) for src in srcs)
     assert len(srcs) == 6 and len(set(srcs)) == summary["inline_count"] == 3
     assert srcs[0] == srcs[2] and srcs[1] == srcs[3] == srcs[4]
     assert summary["total_bytes"] == len(b"firstsecondthird")
@@ -803,7 +808,7 @@ def test_nonlocal_file_uris_are_rejected_before_opening(cfg, url):
 
 def test_quote_owns_its_cid_even_if_it_matches_new_image_hash(cfg):
     image = _write(cfg.drafts_dir / "new.png", b"new content")
-    cid = "mt_" + hashlib.sha256(image.read_bytes()).hexdigest()[:12]
+    cid = "mt_" + hashlib.sha256(image.read_bytes()).hexdigest()[:12] + "@example.com"
     _write(cfg.drafts_dir / "quote/q.png", b"old content")
     _write(cfg.drafts_dir / "quote/cid_map.json", json.dumps({cid: {"filename": "q.png"}}))
     _write(cfg.drafts_dir / "original.html", f'<img src="cid:{cid}">')
@@ -819,7 +824,7 @@ def test_quote_owns_its_cid_even_if_it_matches_new_image_hash(cfg):
     html = BeautifulSoup(_html(msg), "html.parser")
     assert html.select_one(".mt-quote-wrapper img")["src"] == f"cid:{cid}"
     new_cid = html.img["src"].removeprefix("cid:")
-    assert re.fullmatch("mt_[0-9a-f]{12}", new_cid)
+    assert re.fullmatch(r"mt_[0-9a-f]{12}@example\.com", new_cid)
     assert parts[f"<{new_cid}>"] == b"new content"
 
 
@@ -965,3 +970,190 @@ def test_missing_declared_attachment_is_a_build_error(cfg, fmt):
     )
     with pytest.raises(DraftBuildError, match="missing file.pdf"):
         build_mime_message(path, cfg)
+
+
+def test_markdown_mixed_ordered_and_unordered_lists_never_continue_numbering(cfg):
+    body = (
+        "请协助确认以下两项：\n"
+        "1. 报价有效期\n"
+        "2. 请提供以下资料：\n"
+        "- 营业执照\n"
+        "- 质检报告\n"
+        "3. 交货周期\n\n"
+        "嵌套子列表（2/3/4空格）：\n"
+        "1. 第一项\n"
+        "2. 请提供以下文件：\n"
+        "  - 文件 A\n"
+        "  - 文件 B\n"
+        "3. 第三项\n\n"
+        "年份续行：\n"
+        "2026. 届时再议。\n\n"
+        "```markdown\n"
+        "1. Code One\n"
+        "- Code Bullet\n"
+        "```\n"
+    )
+    path = write_draft_file(
+        cfg.drafts_dir / "lists.md",
+        DraftMeta(to=["a@example.org"], subject="List Test", signature="none"),
+        body,
+    )
+    msg = _wire(build_mime_message(path, cfg)[0])
+    html = _html(msg)
+    plain = msg.get_body(preferencelist=("plain",)).get_content()
+    soup = BeautifulSoup(html, "html.parser")
+
+    ols = soup.find_all("ol")
+    uls = soup.find_all("ul")
+    # First block: <ol> (1, 2) + <ul> (营业执照, 质检报告) + <ol start="3"> (交货周期)
+    assert [li.get_text(strip=True) for li in ols[0].find_all("li", recursive=False)] == [
+        "报价有效期",
+        "请提供以下资料：",
+    ]
+    assert [li.get_text(strip=True) for li in uls[0].find_all("li", recursive=False)] == [
+        "营业执照",
+        "质检报告",
+    ]
+    assert ols[1].get("start") == "3"
+    assert [li.get_text(strip=True) for li in ols[1].find_all("li", recursive=False)] == ["交货周期"]
+
+    # Second block: 2-space indented bullets nested inside item 2, item 3 stays in same <ol>
+    nested_items = ols[2].find_all("li", recursive=False)
+    assert len(nested_items) == 3
+    nested_ul = nested_items[1].find("ul")
+    assert nested_ul is not None
+    assert [li.get_text(strip=True) for li in nested_ul.find_all("li")] == ["文件 A", "文件 B"]
+    assert nested_items[2].get_text(strip=True) == "第三项"
+
+    # Year number after plain paragraph must stay plain paragraph text, not <ol start="2026">
+    assert all(ol.get("start") != "2026" for ol in ols)
+    assert "2026. 届时再议。" in soup.get_text()
+
+    # Fenced code block remains untouched (wire MIME uses CRLF)
+    assert soup.select_one("pre code").get_text().splitlines() == ["1. Code One", "- Code Bullet"]
+    assert "padding-left: 24px" in ols[0]["style"]
+    assert "padding-left: 24px" in uls[0]["style"]
+
+    # Plain-text fallback preserves clean numbering and bullet prefixes
+    assert "1. 报价有效期" in plain
+    assert "- 营业执照" in plain
+    assert "3. 交货周期" in plain
+    assert "2. 请提供以下文件：\n  - 文件 A\n  - 文件 B\n3. 第三项" in plain.replace("\r\n", "\n")
+
+
+@pytest.mark.parametrize("indent", ["  ", "   ", "    ", "\t"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_markdown_nested_sublist_indents_all_render_inside_parent_item(cfg, indent, eol):
+    body = eol.join([
+        "1. First",
+        "2. Provide:",
+        f"{indent}- Item A",
+        f"{indent}- Item B",
+        "3. Third",
+        "",
+    ])
+    path = write_draft_file(
+        cfg.drafts_dir / "indent.md",
+        DraftMeta(to=["a@example.org"], subject="Indent", signature="none"),
+        body,
+    )
+    soup = BeautifulSoup(_html(_wire(build_mime_message(path, cfg)[0])), "html.parser")
+    ol = soup.find("ol")
+    top_items = ol.find_all("li", recursive=False)
+    assert len(top_items) == 3
+    sub_ul = top_items[1].find("ul")
+    assert sub_ul is not None
+    assert [li.get_text(strip=True) for li in sub_ul.find_all("li")] == ["Item A", "Item B"]
+
+
+def test_multi_round_inline_cids_skip_vml_comments_normalize_and_dedupe_filenames(cfg):
+    # New signature logo + quoted history with BOTH our older logo (same filename!) and vendor's logo,
+    # plus VML-only comments, unwrapped VML tags, percent-encoded and uppercase CIDs.
+    _write(cfg.assets_dir / "company_logo.png", b"new-round-logo")
+    _write(
+        cfg.templates_dir / "signature_zh.md",
+        '<p>Best Regards</p><img src="../assets/company_logo.png" width="80" height="80" />',
+    )
+    quote_dir = cfg.drafts_dir / "multi_assets"
+    _write(quote_dir / "company_logo.png", b"round1-our-logo")
+    _write(quote_dir / "vendor_sig.png", b"round2-vendor-logo")
+    _write(quote_dir / "vml_only.png", b"vml-only-orphan")
+    _write(quote_dir / "unwrapped_vml.png", b"unwrapped-vml-orphan")
+    _write(quote_dir / "href_only.png", b"href-only-orphan")
+    _write(
+        quote_dir / "cid_map.json",
+        json.dumps({
+            "our_r1@example.com": {"filename": "company_logo.png", "content_type": "image/png"},
+            "vendor$1@other.org": {"filename": "vendor_sig.png", "content_type": "image/png"},
+            "vml_only@other.org": {"filename": "vml_only.png", "content_type": "image/png"},
+            "unwrapped@other.org": {"filename": "unwrapped_vml.png", "content_type": "image/png"},
+            "href_only@other.org": {"filename": "href_only.png", "content_type": "image/png"},
+        }),
+    )
+    _write(
+        cfg.drafts_dir / "multi.quote.html",
+        "<html><body>"
+        "<!--[if gte vml 1]><v:shape><v:imagedata src=\"cid:vml_only@other.org\"/></v:shape><![endif]-->"
+        "<v:imagedata src=\"cid:unwrapped@other.org\"/>"
+        "<a href=\"cid:href_only@other.org\">link</a>"
+        "<img id=\"vendor$1@other.org\" src=\"cid:VENDOR%241%40other.org\"/>"
+        "<img id=\"Picture_x0020_1\" src=\"cid:vendor$1@other.org\"/>"
+        "<img id=\"x_OUR_R1@EXAMPLE.COM\" src=\"cid:OUR_R1@EXAMPLE.COM\"/>"
+        "</body></html>",
+    )
+    path = write_draft_file(
+        cfg.drafts_dir / "multi.md",
+        DraftMeta(
+            to=["vendor@other.org"],
+            subject="Re: Multi Round",
+            signature="zh",
+            quote_html="multi.quote.html",
+            quote_assets_dir="multi_assets",
+        ),
+        "Round 3 reply.",
+    )
+    msg, _, _, summary = build_mime_message(path, cfg)
+    parsed = _wire(msg)
+
+    # Exactly 3 inline parts: new logo + vendor round2 + our round1 (NO VML/href orphans, NO duplicates)
+    assert summary["inline_count"] == 3
+    assert summary["warnings"] == []
+
+    related = next(p for p in parsed.walk() if p.get_content_type() == "multipart/related")
+    assert related.get_param("type") == "text/html"
+    inline_parts = [p for p in related.iter_parts() if p.get("Content-ID")]
+    assert len(inline_parts) == 3
+
+    # All inline filenames must be unique (company_logo.png vs company_logo_1.png), with Content-Type name=
+    filenames = [p.get_filename() for p in inline_parts]
+    assert len(set(f.casefold() for f in filenames)) == 3
+    assert "company_logo.png" in filenames and "company_logo_1.png" in filenames
+    for part in inline_parts:
+        assert part.get_content_disposition() == "inline"
+        assert part.get_param("name") == part.get_filename()
+        assert "MIME-Version" not in part
+        cid_val = part["Content-ID"].strip("<>")
+        assert "@" in cid_val
+
+    html = _html(parsed)
+    soup = BeautifulSoup(html, "html.parser")
+    # CID-colliding Outlook Mobile img id="<cid>" / "x_<cid>" attributes must be stripped
+    # (prevents NetEase Mail Master from demoting quoted inline images to attachments),
+    # while benign non-CID ids like Picture_x0020_1 are preserved.
+    quoted_imgs = soup.select(".mt-quote-wrapper img")
+    assert [img.get("id") for img in quoted_imgs] == [None, "Picture_x0020_1", None]
+
+    # Every inline MIME part CID must match a live <img> src in HTML byte-for-byte (normalized!)
+    live_img_cids = {
+        img["src"].removeprefix("cid:")
+        for img in soup.find_all("img", src=True)
+        if img["src"].startswith("cid:")
+    }
+    mime_cids = {p["Content-ID"].strip("<>") for p in inline_parts}
+    assert mime_cids == live_img_cids
+    assert "vendor$1@other.org" in live_img_cids
+    assert "our_r1@example.com" in live_img_cids
+    assert "VENDOR%241" not in html
+    assert "vml_only@other.org" not in mime_cids
+    assert "unwrapped@other.org" not in mime_cids
+    assert "href_only@other.org" not in mime_cids

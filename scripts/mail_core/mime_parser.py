@@ -174,10 +174,12 @@ def _leaf_parts(message: Message, root: bool = True) -> Iterator[tuple[Message, 
     # An attached .eml is a single file. Its body must not enter the outer quote.
     if message.is_multipart() and message.get_content_maintype() == "multipart":
         related = message.get_content_type() == "multipart/related"
-        start = message.get_param("start") if related else None
+        raw_start = message.get_param("start") if related else None
+        start = decode_mime_header(raw_start).strip("<> \t") if isinstance(raw_start, str) else ""
         for index, child in enumerate(message.get_payload()):
             # multipart/related can identify the main HTML itself by Content-ID.
-            is_root = child.get("Content-ID") == start if start else index == 0
+            child_cid = decode_mime_header(child.get("Content-ID")).strip("<> \t")
+            is_root = (child_cid == start) if start else (index == 0)
             yield from _leaf_parts(child, root=related and is_root)
     else:
         yield message, root
@@ -607,11 +609,11 @@ def parse_bodystructure_tree(tree: Any) -> tuple[list[str], BodySnippetPlan]:
             subtype = _sexp_str(node[idx]).strip().lower() if idx < len(node) else ""
             mp_params = _kv_params(node[idx + 1]) if idx + 1 < len(node) else {}
             related = subtype == "related"
-            start_cid = _sexp_str(mp_params.get("start")).strip() if related else ""
+            start_cid = _sexp_str(mp_params.get("start")).strip("<> \t") if related else ""
             for child_idx, child in enumerate(children, start=1):
                 section = f"{prefix}.{child_idx}" if prefix else str(child_idx)
                 is_root = related and (
-                    (_child_cid(child) == start_cid) if start_cid else (child_idx == 1)
+                    (_child_cid(child).strip("<> \t") == start_cid) if start_cid else (child_idx == 1)
                 )
                 _walk(child, section, is_related_root=is_root)
             return

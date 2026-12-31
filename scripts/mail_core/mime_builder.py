@@ -35,9 +35,12 @@ from .mime_parser import QUOTE_HEADER_END_MARKER
 from .signatures import resolve_signature
 
 DEFAULT_EMAIL_CSS = """
-body, p, table { font-family: Arial, "Microsoft YaHei", sans-serif; font-size: 14px;
-                 color: #24292f; line-height: 1.6; }
+body, p, table, ul, ol, li { font-family: Arial, "Microsoft YaHei", sans-serif; font-size: 14px;
+                             color: #24292f; line-height: 1.6; }
 p { margin: 0 0 12px; }
+ul, ol { margin: 0 0 12px; padding-left: 24px; }
+li { margin: 0 0 4px; }
+li > ul, li > ol { margin: 4px 0; }
 table { border-collapse: collapse; margin: 0 0 12px; }
 th, td { border: 1px solid #d0d7de; padding: 6px 12px; text-align: left; }
 th { background-color: #f6f8fa; font-weight: bold; }
@@ -60,10 +63,24 @@ _IMAGE_EXTENSIONS = {
 }
 # A single leading letter and colon denote a Windows drive.
 _URI_SCHEME = re.compile(r"^[a-zA-Z][\w+.-]+:")
-_CID_URL = re.compile(
-    r"""(?:\b(?:src|href|background|poster|data)\s*=\s*|url\(\s*)['"]?cid:([^'"\s)>]+)""",
-    re.I,
-)
+_CSS_CID_URL = re.compile(r"""url\(\s*(['"]?)cid:([^'"\s)>]+)\1\s*\)""", re.I)
+_SKIP_CID_TAGS = frozenset({"script", "style", "link", "noscript", "template"})
+_CID_TAG_ATTRS: dict[str, tuple[str, ...]] = {
+    "img": ("src",),
+    "input": ("src",),
+    "source": ("src",),
+    "video": ("poster",),
+    "body": ("background",),
+    "table": ("background",),
+    "tr": ("background",),
+    "td": ("background",),
+    "th": ("background",),
+    "div": ("background",),
+}
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_THEMATIC_BREAK = re.compile(r"^[ \t]*([*-_])(?:[ \t]*\1){2,}[ \t]*$")
+_LIST_ITEM = re.compile(r"^(?P<indent>[ \t]*)(?P<marker>(?:[-*+])|(?:\d+\.))[ \t]+(?=\S)")
+_RAW_HTML_OPEN = re.compile(r"<\s*(pre|style|script)\b[^>]*>", re.I)
 # css-inline 1.0 replaced load_remote_stylesheets with explicit link handling.
 _OFFLINE_CSS = (
     {"link_tags": "remove"}
@@ -145,8 +162,149 @@ def _body(document: str, *, inline: bool) -> Tag:
     return fragment
 
 
+def _expand_indent(whitespace: str) -> int:
+    col = 0
+    for ch in whitespace:
+        col = (col // 4 + 1) * 4 if ch == "\t" else col + 1
+    return col
+
+
+def _normalize_markdown_lists(text: str) -> str:
+    """Normalize CommonMark/GFM-style lists so Python-Markdown never merges ul into ol."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    raw_html_tag = ""
+    # Stack of (raw_indent, kind) where kind is "ul" or "ol".
+    stack: list[tuple[int, str]] = []
+    prev_kind = "blank"  # "blank" | "list" | "list_cont_blank" | "text"
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        eol = line[len(stripped) :]
+
+        if fence_char:
+            out.append(line)
+            if re.match(
+                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped
+            ):
+                fence_char = ""
+                fence_len = 0
+                prev_kind = "text"
+            continue
+
+        if raw_html_tag:
+            out.append(line)
+            if re.search(rf"</\s*{raw_html_tag}\s*>", stripped, re.I):
+                raw_html_tag = ""
+                prev_kind = "text"
+            continue
+
+        open_m = _FENCE_OPEN.match(stripped)
+        if open_m:
+            marker = open_m.group(1)
+            if marker[0] == "~" or "`" not in stripped[open_m.end() :]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                stack.clear()
+                out.append(line)
+                prev_kind = "text"
+                continue
+
+        html_m = _RAW_HTML_OPEN.search(stripped)
+        if html_m:
+            tag_name = html_m.group(1).lower()
+            if not re.search(rf"</\s*{tag_name}\s*>", stripped[html_m.end() :], re.I):
+                raw_html_tag = tag_name
+            stack.clear()
+            out.append(line)
+            prev_kind = "text"
+            continue
+
+        if not stripped.strip():
+            out.append(line)
+            prev_kind = "blank"
+            continue
+
+        if stripped.lstrip().startswith(">") or _THEMATIC_BREAK.match(stripped):
+            stack.clear()
+            out.append(line)
+            prev_kind = "text"
+            continue
+
+        match = _LIST_ITEM.match(stripped)
+        if match:
+            raw_indent = _expand_indent(match.group("indent"))
+            marker_str = match.group("marker")
+            kind = "ol" if marker_str.endswith(".") else "ul"
+            rest = stripped[len(match.group("indent")) :]
+
+            if not stack:
+                # Top-level Markdown lists cannot be indented 4+ spaces (indented code).
+                if raw_indent >= 4:
+                    out.append(line)
+                    prev_kind = "text"
+                    continue
+                if prev_kind == "text":
+                    if kind == "ol" and marker_str != "1.":
+                        out.append(line)
+                        prev_kind = "text"
+                        continue
+                    out.append("\n")
+                stack.append((raw_indent, kind))
+                out.append(rest + eol)
+                prev_kind = "list"
+                continue
+
+            while len(stack) > 1 and raw_indent < stack[-1][0]:
+                stack.pop()
+
+            top_indent, top_kind = stack[-1]
+            if raw_indent > top_indent:
+                # Normalize 2-space / 3-space / 4-space / tab nested sub-lists to 4 spaces/level.
+                stack.append((raw_indent, kind))
+            elif raw_indent == top_indent:
+                if kind != top_kind or prev_kind == "list_cont_blank":
+                    if prev_kind != "blank":
+                        out.append("\n")
+                    stack[-1] = (raw_indent, kind)
+            else:
+                stack = [(raw_indent, kind)]
+                if (kind != top_kind or prev_kind == "list_cont_blank") and prev_kind != "blank":
+                    out.append("\n")
+
+            depth = len(stack) - 1
+            out.append((" " * (depth * 4)) + rest + eol)
+            prev_kind = "list"
+            continue
+
+        lead_ws = stripped[: len(stripped) - len(stripped.lstrip(" \t"))]
+        raw_indent = _expand_indent(lead_ws)
+        if stack and raw_indent > stack[0][0]:
+            while len(stack) > 1 and raw_indent <= stack[-1][0]:
+                stack.pop()
+            depth = len(stack) - 1
+            if prev_kind == "blank":
+                target_indent = (depth + 1) * 4
+                prev_kind = "list_cont_blank"
+            else:
+                target_indent = depth * 4
+                prev_kind = "list"
+            out.append((" " * target_indent) + stripped.lstrip(" \t") + eol)
+        else:
+            stack.clear()
+            out.append(line)
+            prev_kind = "text"
+
+    return "".join(out)
+
+
 def _markdown(text: str) -> BeautifulSoup:
-    fragment = markdown.markdown(text, extensions=["tables", "fenced_code", "nl2br"])
+    normalized = _normalize_markdown_lists(text)
+    fragment = markdown.markdown(
+        normalized, extensions=["tables", "fenced_code", "nl2br", "sane_lists"]
+    )
     # Keep the fragment's own style tags until it is placed in the new document.
     return BeautifulSoup(fragment, "html.parser")
 
@@ -156,7 +314,37 @@ def _plain_text(fragment: Tag) -> str:
     text = copy(fragment)
     # A plain-format signature comes straight from Markdown without inlining.
     _remove_styles(text)
+    for lst in text.find_all(["ul", "ol"]):
+        for child in list(lst.contents):
+            if isinstance(child, str) and not child.strip():
+                child.extract()
+        if not (isinstance(lst.previous_sibling, str) and lst.previous_sibling.endswith("\n")):
+            lst.insert_before("\n")
+        if lst.parent is None or lst.parent.name != "li":
+            if not (isinstance(lst.next_sibling, str) and lst.next_sibling.startswith("\n")):
+                lst.insert_after("\n")
+        else:
+            # Trim trailing whitespace text nodes inside <li> after a nested list.
+            next_sib = lst.next_sibling
+            while isinstance(next_sib, str) and not next_sib.strip():
+                to_drop = next_sib
+                next_sib = next_sib.next_sibling
+                to_drop.extract()
+        depth = sum(1 for parent in lst.parents if parent.name in ("ul", "ol"))
+        indent = "  " * depth
+        start_attr = str(lst.get("start") or "1").strip()
+        start = int(start_attr) if lst.name == "ol" and start_attr.isdigit() else 1
+        for idx, li in enumerate(lst.find_all("li", recursive=False), start=start):
+            prefix = f"{indent}{idx}. " if lst.name == "ol" else f"{indent}- "
+            li.insert(0, prefix)
     for tag in text.find_all(["br", "p", "div", "li", "tr", "pre", "blockquote", "h1", "h2", "h3"]):
+        if (
+            tag.name == "li"
+            and tag.contents
+            and isinstance(tag.contents[-1], Tag)
+            and tag.contents[-1].name in ("ul", "ol")
+        ):
+            continue
         if not (isinstance(tag.next_sibling, str) and tag.next_sibling.startswith("\n")):
             tag.insert_after("\n")
     for row in reversed(text.find_all("tr")):
@@ -173,22 +361,47 @@ class _Asset:
     content_type: str
     cid: str = ""
 
-    def attach(self, part: EmailMessage) -> None:
+    def attach(self, part: EmailMessage, *, filename: str | None = None) -> None:
         data = self.path.read_bytes()
         if len(data) != self.size:
             raise DraftBuildError(f"File size changed during compilation: {self.path.name}")
         maintype, subtype = self.content_type.split("/", 1)
+        target_name = filename or self.path.name
         if self.cid:
             part.add_related(
                 data,
                 maintype=maintype,
                 subtype=subtype,
-                filename=self.path.name,
+                filename=target_name,
                 cid=f"<{self.cid}>",
                 disposition="inline",
+                params={"name": target_name},
             )
         else:
-            part.add_attachment(data, maintype=maintype, subtype=subtype, filename=self.path.name)
+            part.add_attachment(
+                data,
+                maintype=maintype,
+                subtype=subtype,
+                filename=target_name,
+                params={"name": target_name},
+            )
+
+
+def _unique_inline_names(items: list[_Asset]) -> list[str]:
+    """Ensure no two inline parts in multipart/related share the same filename."""
+    used: set[str] = set()
+    names: list[str] = []
+    for item in items:
+        base = Path(item.path.name)
+        stem, suffix = base.stem, base.suffix
+        candidate = base.name
+        index = 1
+        while candidate.casefold() in used:
+            candidate = f"{stem}_{index}{suffix}"
+            index += 1
+        used.add(candidate.casefold())
+        names.append(candidate)
+    return names
 
 
 def _asset(path: Path, cid: str = "", content_type: str = "") -> _Asset:
@@ -244,10 +457,10 @@ def _check_size(files: list[_Asset], limit_mb: float) -> int:
     return total
 
 
-def _quoted_assets(
-    directory: Path, cids: list[str], warnings: list[str]
-) -> list[_Asset]:
-    """Load only referenced parts. Never follow a file path supplied by quoted HTML."""
+def _load_quote_manifest(
+    directory: Path,
+) -> tuple[dict[str, tuple[str, Any]], dict[str, tuple[str, Any]]]:
+    """Load cid_map.json (or scan directory) into exact and case-insensitive lookup maps."""
     manifest = directory / "cid_map.json"
     if manifest.is_file():
         mapping = json.loads(manifest.read_text(encoding="utf-8-sig"))
@@ -260,12 +473,113 @@ def _quoted_assets(
                 mapping[path.name] = {"filename": path.name}
                 mapping.setdefault(path.stem, {"filename": path.name})
 
-    files = []
+    exact: dict[str, tuple[str, Any]] = {}
+    casefold_map: dict[str, tuple[str, Any]] = {}
+    for raw_key, entry in mapping.items():
+        if not isinstance(raw_key, str):
+            continue
+        bare = raw_key.strip("<> \t")
+        if not bare:
+            continue
+        exact[bare] = (bare, entry)
+        exact[f"<{bare}>"] = (bare, entry)
+        casefold_map.setdefault(bare.lower(), (bare, entry))
+    return exact, casefold_map
+
+
+def _is_skipped_cid_tag(tag: Tag) -> bool:
+    current: Any = tag
+    while isinstance(current, Tag):
+        name = (current.name or "").lower()
+        if ":" in name or name in _SKIP_CID_TAGS:
+            return True
+        current = current.parent
+    return False
+
+
+def _collect_quoted_cids_and_assets(
+    quote_body: Tag | None,
+    quote_dir: Path | None,
+    warnings: list[str],
+) -> tuple[list[str], list[_Asset]]:
+    """Collect CIDs strictly from live HTML DOM tags (never comments/VML) and normalize URLs."""
+    if quote_body is None:
+        return [], []
+
+    exact_map: dict[str, tuple[str, Any]] = {}
+    ci_map: dict[str, tuple[str, Any]] = {}
+    if quote_dir is not None and quote_dir.is_dir():
+        exact_map, ci_map = _load_quote_manifest(quote_dir)
+
+    cids: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _canonical_cid(raw_value: str) -> str:
+        decoded = unquote(unescape(raw_value)).strip("<> \t")
+        if not decoded:
+            return ""
+        hit = exact_map.get(decoded) or exact_map.get(f"<{decoded}>") or ci_map.get(decoded.lower())
+        canonical = hit[0] if hit is not None else decoded
+        key = canonical.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            cids.append(canonical)
+        return canonical
+
+    for tag in quote_body.find_all(True):
+        if _is_skipped_cid_tag(tag):
+            continue
+        tag_name = (tag.name or "").lower()
+        for attr in _CID_TAG_ATTRS.get(tag_name, ()):
+            raw_attr = tag.get(attr)
+            if not isinstance(raw_attr, str):
+                continue
+            stripped_attr = raw_attr.strip()
+            if stripped_attr.lower().startswith("cid:"):
+                canonical = _canonical_cid(stripped_attr[4:])
+                if canonical:
+                    tag[attr] = f"cid:{canonical}"
+                    if tag_name == "img" and attr == "src":
+                        # Outlook Mobile stamps id="<cid>" on quoted <img> tags; BeautifulSoup
+                        # sorts attributes alphabetically (id before src), which causes clients
+                        # like NetEase Mail Master to fail cid matching and demote inline images
+                        # into regular attachments on re-save/send.
+                        raw_id = tag.get("id")
+                        if isinstance(raw_id, str):
+                            norm_id = unquote(unescape(raw_id)).strip("<> \t")
+                            if norm_id.lower().startswith("cid:"):
+                                norm_id = norm_id[4:].strip("<> \t")
+                            stripped_x = re.sub(r"^(?:x_)+", "", norm_id, flags=re.I)
+                            if (
+                                norm_id.lower() == canonical.lower()
+                                or stripped_x.lower() == canonical.lower()
+                                or "@" in norm_id
+                            ):
+                                tag.attrs.pop("id", None)
+        raw_style = tag.get("style")
+        if isinstance(raw_style, str) and "cid:" in raw_style.lower():
+            def _replace_css_cid(match: re.Match[str]) -> str:
+                quote_ch, raw_cid = match.group(1), match.group(2)
+                canonical = _canonical_cid(raw_cid)
+                return f"url({quote_ch}cid:{canonical}{quote_ch})" if canonical else match.group(0)
+
+            tag["style"] = _CSS_CID_URL.sub(_replace_css_cid, raw_style)
+
+    if not cids:
+        return [], []
+    if quote_dir is None:
+        warnings.append("Quoted content references CIDs without a quote assets directory")
+        return cids, []
+    if not quote_dir.is_dir():
+        raise DraftBuildError(f"Missing quote assets directory: {quote_dir}")
+
+    files: list[_Asset] = []
     for cid in cids:
-        entry = mapping.get(cid, mapping.get(f"<{cid}>"))
-        if entry is None:
+        hit = exact_map.get(cid) or exact_map.get(f"<{cid}>") or ci_map.get(cid.lower())
+        if hit is None:
             warnings.append(f"No quoted asset for CID {cid}")
             continue
+        canonical_cid, entry = hit
         if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
             raise DraftBuildError("Invalid filename in cid_map.json")
         filename = entry["filename"]
@@ -274,12 +588,18 @@ def _quoted_assets(
         content_type = entry.get("content_type", "")
         if not isinstance(content_type, str):
             raise DraftBuildError("Invalid content type in cid_map.json")
-        files.append(_inline_image(directory / filename, cid, content_type, quote_dir=directory))
-    return files
+        files.append(
+            _inline_image(quote_dir / filename, canonical_cid, content_type, quote_dir=quote_dir)
+        )
+    return cids, files
 
 
 def _embed_images(
-    fragment: BeautifulSoup, base: Path, images: dict[str, _Asset], reserved: set[str]
+    fragment: BeautifulSoup,
+    base: Path,
+    images: dict[str, _Asset],
+    reserved: set[str],
+    domain: str,
 ) -> None:
     """Resolve images at their Markdown source, sharing one part per distinct payload."""
     by_path: dict[Path, str] = {}
@@ -300,17 +620,19 @@ def _embed_images(
         if digest not in images:
             # Quoted CIDs belong to the original message and must never be changed.
             candidate = digest
-            while f"mt_{candidate[:12]}" in reserved:
+            cid = f"mt_{candidate[:12]}@{domain}"
+            while cid.lower() in reserved:
                 candidate = hashlib.sha256(candidate.encode("ascii")).hexdigest()
-            item.cid = f"mt_{candidate[:12]}"
-            reserved.add(item.cid)
+                cid = f"mt_{candidate[:12]}@{domain}"
+            item.cid = cid
+            reserved.add(cid.lower())
             images[digest] = item
         by_path[path] = f"cid:{images[digest].cid}"
         img["src"] = by_path[path]
 
 
 def _render(
-    meta: DraftMeta, body: str, base: Path, cfg: MailConfig, warnings: list[str]
+    meta: DraftMeta, body: str, base: Path, cfg: MailConfig, warnings: list[str], domain: str
 ) -> tuple[str, str, list[_Asset], list[_Asset], str]:
     signature = None
     resolved_sig_key = ""
@@ -356,6 +678,8 @@ def _render(
                     sections.append(text_part)
         return "\n\n".join(sections), "", [], [], resolved_sig_key
 
+    quote_assets_path = _local_path(meta.quote_assets_dir, base) if meta.quote_assets_dir else None
+    cids, inline = _collect_quoted_cids_and_assets(quote_body, quote_assets_path, warnings)
     quoted_body_html = quote_body.decode_contents() if quote_body is not None else ""
     quoted_header_html = quote_header.decode_contents() if quote_header is not None else ""
     quoted = (
@@ -363,20 +687,14 @@ def _render(
         if quoted_header_html
         else quoted_body_html
     )
-    cids = list(dict.fromkeys(unquote(unescape(cid)) for cid in _CID_URL.findall(quoted_body_html)))
-    inline = []
-    if cids and meta.quote_assets_dir:
-        inline = _quoted_assets(_local_path(meta.quote_assets_dir, base), cids, warnings)
-    elif cids:
-        warnings.append("Quoted content references CIDs without a quote assets directory")
 
     reserved = {cid.lower() for cid in cids}
     images: dict[str, _Asset] = {}
     content = _markdown(body)
-    _embed_images(content, base, images, reserved)
+    _embed_images(content, base, images, reserved, domain)
     new_html = content.decode_contents()
     if signature is not None:
-        _embed_images(signature, cfg.templates_dir, images, reserved)
+        _embed_images(signature, cfg.templates_dir, images, reserved, domain)
         sig_attr = f' data-mt-sig="{escape(resolved_sig_key, quote=True)}"' if resolved_sig_key else ""
         new_html += (
             f'\n<!-- mail-tracker:sig-start -->\n<div class="mt-signature"{sig_attr}>'
@@ -412,9 +730,11 @@ def _compile(
     warnings = []
     if not any(recipient.strip() for recipient in meta.to):
         warnings.append("To is empty. Add a recipient before sending.")
+    sender = extract_email_address(cfg.my_email)
+    domain = sender.partition("@")[2] or "local.invalid"
     attachments = [_asset(_local_path(name, base)) for name in meta.attachments]
     plain, html, inline, own_images, resolved_sig_key = _render(
-        meta, strip_ref_blocks(body), base, cfg, warnings
+        meta, strip_ref_blocks(body), base, cfg, warnings, domain
     )
     total = _check_size(attachments + inline, cfg.max_attachment_mb)
     for item in own_images:
@@ -424,8 +744,6 @@ def _compile(
                 "consider resizing to reduce email size."
             )
 
-    sender = extract_email_address(cfg.my_email)
-    domain = sender.partition("@")[2] or "local.invalid"
     message_id = f"<mt.{uuid4().hex}@{domain}>"
     nonce = secrets.token_hex(8)
     msg = EmailMessage(policy=policy.SMTP)
@@ -448,10 +766,16 @@ def _compile(
     if meta.format == "html":
         msg.add_alternative(html, subtype="html")
         html_part = msg.get_body(preferencelist=("html",))
-        for item in inline:
-            item.attach(html_part)
+        inline_names = _unique_inline_names(inline)
+        for item, inline_name in zip(inline, inline_names, strict=True):
+            item.attach(html_part, filename=inline_name)
+        if inline:
+            html_part.set_param("type", "text/html", header="Content-Type")
     for item in attachments:
         item.attach(msg)
+    for part in msg.walk():
+        if part is not msg and "MIME-Version" in part:
+            del part["MIME-Version"]
     summary = {
         "to": meta.to,
         "cc": meta.cc,
